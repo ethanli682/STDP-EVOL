@@ -25,6 +25,7 @@ from GA_utils_history_loader import *
 from GA_utils_plotting import *
 from GA_utils_diversity_calc import *
 from GA_utils_framed_records import FramedRecordWriter, framed_paths_from_csv
+from GA_utils_activity import record_best_activity
                  
 
 dispatch_skipped_no_candidates = 0
@@ -662,6 +663,7 @@ def main(args):
                 skipped_malformed_records = 0
                 skipped_invalid_fitness_records = 0
                 valid_fitness_records = 0
+                activity_candidates = []
 
                 # Optional task-supplied fitness post-processor (see
                 # _load_post_fitness_hook). Loaded once per Part 2.
@@ -771,6 +773,8 @@ def main(args):
                         # log entries, causing a single lucky outlier seed to promote the
                         # gene to elite status N times — corrupting all optimizer histories.
                         _write_entry = reportParam.copy()
+                        _write_entry['candidate_batch_index'] = rep_n + 1
+                        activity_candidates.append(_write_entry)
                         # fitnessScore is already the mean; raw_scores retains per-seed data.
 
                         if ea.geneFormat == 'json':
@@ -797,6 +801,25 @@ def main(args):
 
                 if framed_writer is not None:
                     framed_writer.close()
+
+                activity_count = sum(bool(c.get('layer_activity')) for c in activity_candidates)
+                print(
+                    f"[Activity plots] Agent {args.agent_idx}: "
+                    f"{activity_count}/{len(activity_candidates)} valid candidates have layer_activity; "
+                    f"output directory={os.path.abspath(os.path.join(args.path, 'graphs'))}",
+                    flush=True,
+                )
+                if activity_count:
+                    record_best_activity(args, activity_candidates)
+                elif activity_candidates:
+                    print(
+                        "[Activity plots] Skipped: task reports contain no layer_activity. "
+                        "Check that the running task_dotTracing.py and dot_tracingtask.py "
+                        "include activity reporting.",
+                        flush=True,
+                    )
+                else:
+                    print("[Activity plots] Skipped: no valid candidate results were processed.", flush=True)
 
                 print(
                     f"GA - Part 2 - Agent - {args.agent_idx} - SkipCounter unreadable_reports={skipped_unreadable_reports} malformed_records={skipped_malformed_records} invalid_fitness_records={skipped_invalid_fitness_records} no_candidate_dispatch={dispatch_skipped_no_candidates}",
@@ -1018,7 +1041,7 @@ if __name__ == "__main__":
     parser.add_argument("--evolutionType", type=str, default='CMA_ES') # GA, CMA_ES, SNES, etc. Comma-separated for multiple (e.g. GA,CMA_ES,SNES) - randomly picks one per agent
     
     # Example - Find the Siquence task
-    parser.add_argument("--path", type=str, default='../Para-HADES_Tasks/dot_tracing22f')   #ES_FindSeq    # pass to the next process
+    parser.add_argument("--path", type=str, default='../Para-HADES_Tasks/dot_tracing25f')   #ES_FindSeq    # pass to the next process
     parser.add_argument("--paramFile", type=str, default='task_dotTracing.yaml')      # pass to the next process
     parser.add_argument("--taskFilename", type=str, default='task_dotTracing.py')      # pass to the next process
     parser.add_argument("--evolutionTarget", type=int, default=1)      # 1 = Max, -1 = Min

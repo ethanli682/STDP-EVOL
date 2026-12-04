@@ -14,6 +14,7 @@ import numpy as np
 
 # main dot tracing task in this file
 import dot_tracingtask
+from GA_utils_activity import average_activity_reports
 
 # Import the unified plotting system
 from GA_utils_plotting import UnifiedPlotter
@@ -85,6 +86,7 @@ def main(args):
               f"{pformat(params_config[gene_num].get('param', {}), sort_dicts=False)}",
               flush=True)
         fitness = []
+        activity_reports = []
         for test in range(args.total_test_with_same_param):
             #-----------------------
             outP = run_task(params_config[gene_num], args)
@@ -96,13 +98,20 @@ def main(args):
             if outP is None:
                 outP = {"fitnessScore": None, "error": "Task returned no result"}
             if outP['fitnessScore'] is not None:
-                fitness.append(outP['fitnessScore'])    
+                fitness.append(outP['fitnessScore'])
+                activity_reports.append(outP.get('layer_activity', {}))
 
         print(f"[{candidate_label}] Fitness scores: {fitness} | "
               f"Mean fitness: {float(np.mean(fitness)) if fitness else 'N/A'}",
               flush=True)
         if len(fitness) > 0:
             outP['fitnessScore'] = fitness
+            outP['layer_activity'] = average_activity_reports(activity_reports)
+            print(
+                f"[{candidate_label}] Activity measurements for GA: "
+                f"{', '.join(sorted(outP['layer_activity'])) or 'NONE'}",
+                flush=True,
+            )
 
         if not outP is None:
             for k,v in outP.items():

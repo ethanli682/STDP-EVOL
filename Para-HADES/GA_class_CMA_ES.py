@@ -15,6 +15,142 @@ except ImportError:
     print("[CMA-ES WARNING] Could not import Loader/Scaler classes. Disk streaming will fail.", flush=True)
 
 
+# Version of the state-file layout. A state without this exact number (written by older
+# code, whose mean may live in the old gene-normalizer units) is discarded, not resumed.
+STATE_FORMAT = 2
+BOUND_METHODS = ('transform', 'tanh')
+
+# Periodic linear-quadratic box transformation of pycma (BoxConstraintsLinQuadTransformation,
+# margin_width2) for bounds [-1, 1]: identity on [-0.95, 0.95], quadratic towards each bound,
+# then mirrored, with period 4.2. Unlike tanh it keeps a fitness signal past the bound, so the
+# search can sit on the bound instead of drifting to large values where tanh is flat.
+_TF_LB, _TF_UB, _TF_AL, _TF_AU = -1.0, 1.0, 0.05, 0.05
+
+
+def _transform_linquad(x):
+    y = np.array(x, dtype=np.float64, copy=True)
+    lb, ub, al, au = _TF_LB, _TF_UB, _TF_AL, _TF_AU
+    idx = (y < lb - 2 * al - (ub - lb) / 2.0) | (y > ub + 2 * au + (ub - lb) / 2.0)
+    if idx.any():
+        period = 2 * (ub - lb + al + au)
+        start = lb - 2 * al - (ub - lb) / 2.0
+        y[idx] -= period * ((y[idx] - start) // period)
+    idx = y > ub + au
+    y[idx] -= 2 * (y[idx] - ub - au)
+    idx = y < lb - al
+    y[idx] += 2 * (lb - al - y[idx])
+    idx = y < lb + al
+    y[idx] = lb + (y[idx] - (lb - al)) ** 2 / 4 / al
+    idx = y > ub - au
+    y[idx] = ub - (y[idx] - (ub + au)) ** 2 / 4 / au
+    return y
+
+
+def _transform_linquad_inverse(g):
+    """Principal inverse of _transform_linquad, into [lb - al, ub + au]."""
+    g = np.clip(np.array(g, dtype=np.float64), _TF_LB, _TF_UB)
+    y = g.copy()
+    lo = g < _TF_LB + _TF_AL
+    y[lo] = (_TF_LB - _TF_AL) + np.sqrt(4 * _TF_AL * (g[lo] - _TF_LB))
+    hi = g > _TF_UB - _TF_AU
+    y[hi] = (_TF_UB + _TF_AU) - np.sqrt(4 * _TF_AU * (_TF_UB - g[hi]))
+    return y
+
+
+def _gene_to_genotype(gene, gene_min, method, geno_map=None):
+    """Stored gene -> the unbounded vector CMA-ES works with.
+    With 'transform', coordinates the principal inverse cannot recover (the search point was
+    in the quadratic margin or beyond the bound) are restored from geno_map, kept sparsely in
+    the state file; genes not in the map (other agents, random genes) use the inverse."""
+    g = np.asarray(gene, dtype=np.float64)
+    if gene_min == 0.0:
+        g = g * 2.0 - 1.0
+    if method == 'tanh':
+        eps = 1e-6
+        return np.arctanh(np.clip(g, -1.0 + eps, 1.0 - eps))
+    x = _transform_linquad_inverse(g)
+    if geno_map:
+        entry = geno_map.get(_gene_key(gene))
+        if entry is not None:
+            idx, vals = entry
+            x[np.asarray(idx, dtype=np.int64)] = vals
+    return x
+
+
+def _genotype_to_gene(x, method, gene_min):
+    """Unbounded tensor (pop, n) -> list of stored genes in [-1, 1] (or [0, 1])."""
+    if method == 'tanh':
+        g = torch.tanh(x)
+    else:
+        g = torch.tensor(_transform_linquad(x.detach().cpu().numpy()), dtype=torch.float64)
+    if gene_min == 0.0:
+        g = (g + 1.0) / 2.0
+    lower = 0.0 if gene_min == 0 else -1.0
+    return torch.clamp(g, lower, 1.0).cpu().tolist()
+
+
+def _gene_key(gene):
+    """Exact fingerprint of a stored gene, used to find its mirrored partner in the pair map.
+    Genes round-trip losslessly through the JSON and pickle history, so no rounding."""
+    import hashlib
+    a = np.asarray(gene, dtype=np.float64).ravel() + 0.0   # + 0.0 turns -0.0 into 0.0
+    return hashlib.blake2b(a.tobytes(), digest_size=8).hexdigest()
+
+
+def _pairwise_filter(order, pair_ids):
+    """Keep `order` (indices, best first) but drop every gene whose mirrored partner
+    already appears earlier, so at most one gene per pair reaches the update.
+    Genes without a pair id (None) are always kept."""
+    seen, keep = set(), []
+    for i in order:
+        pid = pair_ids[i]
+        if pid is not None:
+            if pid in seen:
+                continue
+            seen.add(pid)
+        keep.append(i)
+    return np.asarray(keep, dtype=np.int64)
+
+
+def _orthogonalize_blocks(z):
+    """Replace each block of d rows by orthogonal directions with the same row lengths."""
+    p, d = z.shape
+    if d < 2 or p == 0:
+        return z
+    norms = torch.norm(z, dim=1, keepdim=True)
+    blocks = []
+    for start in range(0, p, d):
+        block = z[start:start + d]
+        try:
+            q, _ = torch.linalg.qr(block.T, mode='reduced')
+            blocks.append(q.T * norms[start:start + block.shape[0]])
+        except Exception:
+            blocks.append(block)  # keep the plain draw on QR failure
+    return torch.cat(blocks, dim=0)
+
+
+def _sample_noise(pop, n_g, use_mirroring, use_orthogonal_sampling, device):
+    """Standard-normal noise for `pop` candidates of dimension n_g.
+
+    Mirrored orthogonal sampling (Wang, Emmerich, Baeck 2019, Evol. Comput. 27(4)):
+    orthogonalize the first half in blocks of n_g rows, THEN mirror it, so row i and
+    row i + pop//2 are exact opposites and rows inside a block are orthogonal. An odd
+    population gets one extra plain row at the end. The old order (mirror, then
+    orthogonalize) made QR return the same Q for A and -A, which turned every mirrored
+    block into a copy (3 unique candidates out of 5 with 2 genes)."""
+    if use_mirroring:
+        half = pop // 2
+        z_half = torch.randn(half, n_g, device=device)
+        if use_orthogonal_sampling:
+            z_half = _orthogonalize_blocks(z_half)
+        z = torch.cat([z_half, -z_half], dim=0)
+        if z.shape[0] < pop:
+            z = torch.cat([z, torch.randn(1, n_g, device=device)], dim=0)
+        return z
+    z = torch.randn(pop, n_g, device=device)
+    return _orthogonalize_blocks(z) if use_orthogonal_sampling else z
+
+
 def _get_coevo_groups(EA_Class, n):
     """
     Return an ordered dict of co-evolution groups from EA_Class.coevo_groups.
@@ -301,6 +437,28 @@ def createCandidateGene_CMA_ES(
     stagnation_window = int(config.get('stagnation_window', 10))
     sigma_boost_factor = float(config.get('sigma_boost_factor', 2.0))
     random_injection_rate = float(config.get('random_injection_rate', 0.15))
+    # Negative ("active") weights in the covariance update. Off by default: with this
+    # archive-based update (the best genes of ALL history, not the latest generation) they
+    # drove C below zero and froze the update in 16% of test runs; removing them cut that to
+    # 3% and never worsened the result (.work/cmaes_dup experiments 2 and 5, 2026-11-04).
+    use_active_negative_weights = bool(config.get('use_active_negative_weights', False))
+    # Per-dimension gene normalizer. Off by default: it is fitted on stored genes in [-1, 1]
+    # but was applied to arctanh(gene), and refitted every call while m, C and p_sigma
+    # persist. Near a bound this blew values up to thousands and froze 59% of runs.
+    use_gene_scaler_cfg = bool(config.get('use_gene_scaler', False))
+    # Pairwise selection (Auger, Brockhoff, Hansen 2011): at most one gene of each mirrored
+    # pair enters the update. Pairs are remembered in the state file (pair_map), so the
+    # saved gene records need no extra field.
+    use_pairwise_selection = bool(config.get('use_pairwise_selection', True)) and use_mirroring
+    pair_map_max = int(config.get('pair_map_max', 200000))
+    # How the unbounded search space maps to genes in [-1, 1]. 'transform' (default): pycma's
+    # periodic linear-quadratic map; on test functions with the optimum on the bound it ended
+    # 1-6 powers of ten closer than 'tanh' in 7 of 8 settings (.work/cmaes_dup experiment 8).
+    bound_handling = str(config.get('bound_handling', 'transform')).lower()
+    if bound_handling not in BOUND_METHODS:
+        raise ValueError(f"CMA_ES bound_handling must be one of {BOUND_METHODS}, got {bound_handling!r}")
+    # Cap on stored unbounded coordinates (sparse) used by 'transform'.
+    geno_map_max_values = int(config.get('geno_map_max_values', 5_000_000))
 
     use_gpu = getattr(args, 'gpu', False) and torch.cuda.is_available()
     device = torch.device('cuda' if use_gpu else 'cpu')
@@ -324,6 +482,15 @@ def createCandidateGene_CMA_ES(
         except Exception as e:
             print(f"[CMA-ES ERROR] Corrupt state file: {e}. Starting fresh.", flush=True)
 
+    # A state from older code, or made with another bound method, describes a different
+    # search space: its mean and covariance cannot be resumed. Start fresh and say so.
+    if cma_state and (cma_state.get('state_format') != STATE_FORMAT
+                      or cma_state.get('bound_handling') != bound_handling):
+        print(f"[CMA-ES] State file {state_path} has format {cma_state.get('state_format')} / "
+              f"bound handling {cma_state.get('bound_handling')}; this code needs format "
+              f"{STATE_FORMAT} / {bound_handling}. Starting a fresh CMA-ES state.", flush=True)
+        cma_state = {}
+
     # Validate state matches current group structure
     state_valid = (
         'groups' in cma_state and
@@ -341,7 +508,7 @@ def createCandidateGene_CMA_ES(
     if not state_valid:
         if verbose and verbose > 0:
             print(f"[CMA-ES] Initializing new state with {len(group_names)} coevo groups", flush=True)
-        # Warm-start mean from population centroid (arctanh space) to skip the
+        # Warm-start mean from population centroid (search space) to skip the
         # early iterations where m=0 is far from the actual gene distribution.
         init_m_full = None
 
@@ -362,11 +529,7 @@ def createCandidateGene_CMA_ES(
                     if 'gene' in obj:
                         founder_gene = np.array(obj['gene'], dtype=np.float32)
                 if founder_gene is not None and len(founder_gene) == n:
-                    eps = 1e-6
-                    g = founder_gene
-                    if gene_min == 0.0:
-                        g = g * 2.0 - 1.0
-                    init_m_full = np.arctanh(np.clip(g, -1.0 + eps, 1.0 - eps)).astype(np.float32)
+                    init_m_full = _gene_to_genotype(founder_gene, gene_min, bound_handling).astype(np.float32)
                     if verbose and verbose > 0:
                         print(f"[CMA-ES] Seeded mean from founder: {initial_mean_path}", flush=True)
                 else:
@@ -377,21 +540,18 @@ def createCandidateGene_CMA_ES(
         # Priority 2: population centroid warm-start
         if init_m_full is None and genePopulation is not None and len(genePopulation) > 0:
             try:
-                eps = 1e-6
                 genes_raw = []
                 for p in genePopulation:
                     if p.get('fitnessScore') is not None and p.get('gene') is not None:
                         g = np.array(p['gene'], dtype=np.float32)
                         if len(g) == n:
-                            if gene_min == 0.0:
-                                g = g * 2.0 - 1.0
-                            genes_raw.append(np.arctanh(np.clip(g, -1.0 + eps, 1.0 - eps)))
+                            genes_raw.append(_gene_to_genotype(g, gene_min, bound_handling))
                 if genes_raw:
                     init_m_full = np.mean(genes_raw, axis=0).astype(np.float32)
             except Exception:
                 init_m_full = None
 
-        cma_state = {'groups': {}}
+        cma_state = {'groups': {}, 'state_format': STATE_FORMAT, 'bound_handling': bound_handling}
         for gname in group_names:
             n_g = coevo_groups[gname]['dim']
             diag = _decide_diag_mode(n_g, diag_mode_cfg, diag_mode_threshold, max_full_cov_gib)
@@ -409,6 +569,11 @@ def createCandidateGene_CMA_ES(
             mode = "DIAG" if gs['diag_mode'] else "FULL"
             lam = gs['lambda']
             print(f"[CMA-ES]   Group '{gname}': dim={n_g} cov={mode} lambda={lam} iter={gs['iteration']}", flush=True)
+
+    # Mirrored pairs from earlier calls: exact gene fingerprint -> pair id.
+    _pair_map = cma_state.setdefault('pair_map', {})
+    # Unbounded coordinates the inverse transform cannot recover: fingerprint -> (idx, values).
+    _geno_map = cma_state.setdefault('geno_map', {})
 
     # ════════════════════════════════════════════════════════════════════════
     # 3. DATA LOADING (IN-MEMORY OR STREAMING)
@@ -431,17 +596,17 @@ def createCandidateGene_CMA_ES(
 
             if len(meta) >= max_lambda:
                 meta.sort(key=lambda x: x[1], reverse=(evolution_target == 1))
+                if use_pairwise_selection:
+                    order = _pairwise_filter(
+                        np.arange(len(meta)),
+                        [_pair_map.get(_gene_key(genePopulation[i]['gene'])) for i, _ in meta])
+                    meta = [meta[j] for j in order]
                 target_lambda = min(len(meta), max_lambda)
                 indices = [x[0] for x in meta[:target_lambda]]
 
-                eps = 1e-6
-                genes_list = []
-                for idx in indices:
-                    g_val = np.array(genePopulation[idx]['gene'])
-                    if gene_min == 0.0:
-                        g_val = g_val * 2.0 - 1.0
-                    g_val = np.clip(g_val, -1.0+eps, 1.0-eps)
-                    genes_list.append(np.arctanh(g_val))
+                genes_list = [_gene_to_genotype(genePopulation[idx]['gene'], gene_min,
+                                                bound_handling, _geno_map)
+                              for idx in indices]
 
                 if len(genes_list[0]) == n:
                     elite_genes = torch.tensor(np.array(genes_list), dtype=torch.float32, device=device)
@@ -510,25 +675,23 @@ def createCandidateGene_CMA_ES(
                     except (KeyError, TypeError):
                         continue
                     if len(gene) == n:
-                        eps = 1e-6
-                        g_arr = np.array(gene)
-                        if gene_min == 0.0:
-                            g_arr = g_arr * 2.0 - 1.0
-                        g_arr = np.clip(g_arr, -1.0+eps, 1.0-eps)
-                        gene_unbounded = np.arctanh(g_arr)
+                        pair_id = _pair_map.get(_gene_key(gene)) if use_pairwise_selection else None
+                        gene_unbounded = _gene_to_genotype(gene, gene_min, bound_handling, _geno_map)
 
                         heap_key = -score if evolution_target == 1 else score
                         if len(elite_heap) < heap_size:
-                            heapq.heappush(elite_heap, (heap_key, next(_heap_counter), gene_unbounded, score))
+                            heapq.heappush(elite_heap, (heap_key, next(_heap_counter), gene_unbounded, score, pair_id))
                         elif heap_key < elite_heap[0][0]:
-                            heapq.heapreplace(elite_heap, (heap_key, next(_heap_counter), gene_unbounded, score))
+                            heapq.heapreplace(elite_heap, (heap_key, next(_heap_counter), gene_unbounded, score, pair_id))
 
             collected_genes = []
             collected_scores = []
+            collected_pair_ids = []
             while elite_heap:
-                _, _, gene, score = heapq.heappop(elite_heap)
+                _, _, gene, score, pair_id = heapq.heappop(elite_heap)
                 collected_genes.append(gene)
                 collected_scores.append(score)
+                collected_pair_ids.append(pair_id)
 
             if collected_genes:
                 genes_np = np.array(collected_genes)
@@ -538,12 +701,15 @@ def createCandidateGene_CMA_ES(
                     indices = np.argsort(scores_np)[::-1]
                 else:
                     indices = np.argsort(scores_np)
+                if use_pairwise_selection:
+                    indices = _pairwise_filter(indices, collected_pair_ids)
 
                 target_lambda = min(len(indices), max_lambda)
                 best_indices = indices[:target_lambda]
 
                 genes_selected = genes_np[best_indices]
-                if feature_scaler is not None and getattr(feature_scaler, 'scaling_ready', False):
+                if (use_gene_scaler_cfg and feature_scaler is not None
+                        and getattr(feature_scaler, 'scaling_ready', False)):
                     genes_tensor = torch.tensor(genes_selected, dtype=torch.float32, device=device)
                     genes_normalized = feature_scaler.transform(genes_tensor)
                     elite_genes = genes_normalized.to(dtype=torch.float32, device=device)
@@ -558,7 +724,8 @@ def createCandidateGene_CMA_ES(
 
                 cma_state['eff_lambda'] = target_lambda
                 cma_state['use_gene_scaler'] = (
-                    feature_scaler is not None and getattr(feature_scaler, 'scaling_ready', False))
+                    use_gene_scaler_cfg and feature_scaler is not None
+                    and getattr(feature_scaler, 'scaling_ready', False))
                 scores_selected = scores_np[best_indices]
                 best_current_fitness = (float(np.max(scores_selected)) if evolution_target == 1
                                         else float(np.min(scores_selected)))
@@ -579,6 +746,8 @@ def createCandidateGene_CMA_ES(
         # Compute weights ONCE (shared across all groups)
         weights, weights_pos, weights_neg, mueff = _compute_weights(
             eff_lambda, default_mu, scaler_type, elite_weights, device)
+        if not use_active_negative_weights:
+            weights, weights_neg = weights_pos, None
 
         for gname in group_names:
             ginfo = coevo_groups[gname]
@@ -616,8 +785,21 @@ def createCandidateGene_CMA_ES(
                               f"sigma={info.get('sigma', '?'):.3f})", flush=True)
 
             except Exception as e:
-                if verbose and verbose > 0:
-                    print(f"[CMA-ES ERROR] Update failed for group '{gname}': {e}", flush=True)
+                # A failed update used to leave the state untouched, and since the
+                # cause (e.g. a collapsed covariance) lives in that state, every later
+                # call failed the same way: the run became random search around a frozen
+                # mean. Restart the group instead, keeping its mean when it is finite.
+                print(f"[CMA-ES ERROR] Update failed for group '{gname}': {e}. "
+                      f"Restarting this group.", flush=True)
+                old_m = np.asarray(gs.get('m', np.zeros(ginfo['dim'])), dtype=np.float32)
+                new_gs = _init_group_state(ginfo['dim'], diag_mode=bool(gs.get('diag_mode', True)),
+                                           initial_sigma=initial_sigma)
+                if np.all(np.isfinite(old_m)) and len(old_m) == ginfo['dim']:
+                    new_gs['m'] = old_m
+                cma_state['groups'][gname] = new_gs
+                log_sigmas[gname] = float(new_gs['sigma'])
+                build_in_params['CMA_ES-log'].setdefault('update_failed', []).append(gname)
+                any_restart = True
 
         # ── Stagnation detection & sigma boost ──────────────────────────────
         # Track actual best fitness (not mean-norm proxy) over a rolling window.
@@ -683,47 +865,11 @@ def createCandidateGene_CMA_ES(
         if verbose and verbose > 0:
             print(f"[CMA-ES WARNING] State save failed: {e}", flush=True)
 
-    # Generate per-group noise with mirroring
+    # Generate per-group noise: orthogonalize first, then mirror (see _sample_noise)
     pop = number_of_candidate_genes
-    if use_mirroring:
-        half = pop // 2
-        z_all = {}
-        for gname in group_names:
-            n_g = coevo_groups[gname]['dim']
-            z_half = torch.randn(half, n_g, device=device)
-            z_g = torch.cat([z_half, -z_half], dim=0)
-            if z_g.shape[0] < pop:
-                z_g = torch.cat([z_g, torch.randn(1, n_g, device=device)], dim=0)
-            z_all[gname] = z_g
-    else:
-        z_all = {gname: torch.randn(pop, coevo_groups[gname]['dim'], device=device)
-                 for gname in group_names}
-
-    # Orthogonal sampling per group
-    if use_orthogonal_sampling:
-        for gname in group_names:
-            z = z_all[gname]
-            p, d = z.shape
-            if d < 2:
-                continue
-            if p <= d:
-                try:
-                    q, _ = torch.linalg.qr(z.T, mode='reduced')
-                    z_all[gname] = q.T * torch.norm(z, dim=1, keepdim=True)
-                except Exception:
-                    pass  # keep original z on QR failure
-            else:
-                blocks = []
-                norms = torch.norm(z, dim=1, keepdim=True)
-                for start in range(0, p, d):
-                    block = z[start:start+d]
-                    block_size = block.shape[0]
-                    try:
-                        q, _ = torch.linalg.qr(block.T, mode='reduced')
-                        blocks.append(q.T * norms[start:start+block_size])
-                    except Exception:
-                        blocks.append(block)
-                z_all[gname] = torch.cat(blocks, dim=0)
+    z_all = {gname: _sample_noise(pop, coevo_groups[gname]['dim'], use_mirroring,
+                                  use_orthogonal_sampling, device)
+             for gname in group_names}
 
     # Sample x = m + sigma * B * D * z per group, then concatenate
     gene_parts = []
@@ -755,14 +901,9 @@ def createCandidateGene_CMA_ES(
     else:
         x_denormalized = x_unbounded
 
-    # Bound to [-1, 1] (or [0, 1] if geneMin=0)
-    x_bounded = torch.tanh(x_denormalized)
-
-    if gene_min == 0.0:
-        x_bounded = (x_bounded + 1.0) / 2.0
-
-    lower_bound = 0.0 if gene_min == 0 else -1.0
-    candidates = torch.clamp(x_bounded, lower_bound, 1.0).cpu().tolist()
+    # Map to genes in [-1, 1] (or [0, 1] if geneMin=0)
+    candidates = _genotype_to_gene(x_denormalized, bound_handling, gene_min)
+    genotypes = x_denormalized.detach().cpu().numpy().astype(np.float64)
 
     # ── Random injection ──────────────────────────────────────────────────
     # Replace a fraction of candidates with pure random genes to maintain
@@ -782,7 +923,9 @@ def createCandidateGene_CMA_ES(
     if _n_cand > 1:
         num_random = min(num_random, _n_cand - 1)
     for i in range(num_random):
-        idx = len(candidates) - 1 - i  # replace from the end (worst mirrored)
+        # Replace from the end: the unpaired extra row first (odd population), then
+        # second members of mirrored pairs.
+        idx = len(candidates) - 1 - i
         if idx >= 0:
             if gene_min == 0.0:
                 candidates[idx] = np.random.uniform(0.0, 1.0, n).tolist()
@@ -790,5 +933,51 @@ def createCandidateGene_CMA_ES(
                 candidates[idx] = np.random.uniform(-1.0, 1.0, n).tolist()
     if verbose and verbose > 0:
         print(f"[CMA-ES] Injected {num_random}/{len(candidates)} random candidates", flush=True)
+
+    # Duplicate genes in this batch (expected only once the search has converged
+    # below float precision; a count above 0 before that points at a sampling bug).
+    n_unique = len({tuple(c) for c in candidates})
+    build_in_params['CMA_ES-log']['duplicate_candidates'] = len(candidates) - n_unique
+    if verbose and verbose > 0 and n_unique < len(candidates):
+        print(f"[CMA-ES] {len(candidates) - n_unique} duplicate candidate(s) in this batch", flush=True)
+
+    replaced = {len(candidates) - 1 - i for i in range(num_random)}
+
+    # Remember the unbounded coordinates the inverse transform cannot recover.
+    if bound_handling == 'transform':
+        for j, c in enumerate(candidates):
+            if j in replaced:
+                continue
+            principal = _gene_to_genotype(c, gene_min, bound_handling)
+            idx = np.nonzero(genotypes[j] != principal)[0]
+            if len(idx):
+                _geno_map[_gene_key(c)] = (idx.astype(np.int32).tolist(), genotypes[j][idx].tolist())
+        stored = sum(len(v[0]) for v in _geno_map.values())
+        if stored > geno_map_max_values:   # drop the oldest entries (insertion order)
+            for k in list(_geno_map.keys()):
+                if stored <= geno_map_max_values:
+                    break
+                stored -= len(_geno_map.pop(k)[0])
+
+    # Remember the mirrored pairs (not the injected random genes) for pairwise selection.
+    if use_pairwise_selection:
+        counter = cma_state.get('pair_counter', 0)
+        cma_state['pair_counter'] = counter + 1
+        half = len(candidates) // 2
+        for i in range(half):
+            for j in (i, i + half):
+                if j not in replaced:
+                    _pair_map[_gene_key(candidates[j])] = f'{counter}_{i}'
+        if len(_pair_map) > pair_map_max:  # drop the oldest (dicts keep insertion order)
+            for k in list(_pair_map.keys())[:len(_pair_map) - pair_map_max]:
+                del _pair_map[k]
+
+    if use_pairwise_selection or bound_handling == 'transform':
+        try:
+            with open(state_path, 'wb') as f:
+                pickle.dump(cma_state, f)
+        except Exception as e:
+            if verbose and verbose > 0:
+                print(f"[CMA-ES WARNING] State save (pair map) failed: {e}", flush=True)
 
     return candidates

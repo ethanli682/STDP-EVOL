@@ -24,12 +24,7 @@ param:
     type: float
     name: gc_pc1
     min: 0.0
-    max: 5.0
-  scaler_gc_pc2: 
-    type: float
-    name: gc_pc2
-    min: 0.0
-    max: 5.0 
+    max: 10.0
   tc_decay:
     type: float
     name: tc_decay

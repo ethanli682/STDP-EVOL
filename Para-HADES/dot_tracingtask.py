@@ -1,5 +1,11 @@
 # the goal of this is to improve upon the rewarding mechanism
 
+
+# TRY XAVIER DIST FOR THE WEIGHT INITIALIZATION
+# try with s
+# next try evolving for all const for grid cell
+
+
 import matplotlib
 matplotlib.use("Agg")
 
@@ -21,7 +27,7 @@ from bindsnet.environment.dot_simulator import DotSimulator
 from bindsnet.learning.MCC_learning import MSTDPET
 from bindsnet.network import Network
 from bindsnet.network.monitors import Monitor
-from bindsnet.network.nodes import Input, LIFNodes
+from bindsnet.network.nodes import AdaptiveLIFNodes, Input, LIFNodes
 from bindsnet.network.topology import MulticompartmentConnection
 from bindsnet.network.topology_features import Weight, Mask
 
@@ -43,8 +49,8 @@ parser.add_argument("--env_seed", type=int, default=None)  # optional reproducib
 parser.add_argument("--dim", type=int, default=28)
 parser.add_argument("--granularity", type=int, default=100)
 parser.add_argument("--dt", type=float, default=1.0)
-parser.add_argument("--trn_eps", type=int, default=5)
-parser.add_argument("--tst_eps", type=int, default=5)
+parser.add_argument("--trn_eps", type=int, default=0)
+parser.add_argument("--tst_eps", type=int, default=3)
 parser.add_argument("--decay", type=int, default=4)
 parser.add_argument("--herrs", type=int, default=0)
 parser.add_argument("--diag", type=str2bool, default=False)
@@ -188,9 +194,14 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
                  feat_ac_mc, gran=100, rfname="", pfname="",
                  weight_features=None, render_replays=False, render_every=25,
                  replay_fps=20, replay_prefix="replay", view_r=14,
-                 dim=28, diagnostics=None, reward_type=2, target_spikes=8.0):
+                 dim=28, diagnostics=None, reward_type=2, target_spikes=8.0,
+                 activity_summary=None, spike_sigma=2.0):
+    if episodes <= 0:
+        raise ValueError("runSimulator requires at least one episode; skip disabled phases in do_task")
     if not np.isfinite(target_spikes) or target_spikes <= 0:
         raise ValueError("target_spikes must be finite and positive")
+    if not np.isfinite(spike_sigma) or spike_sigma <= 0:
+        raise ValueError("spike_sigma must be finite and positive")
     dt = net.dt
     peak_v = peak.squeeze(0)                       # (n_gc,) hoisted out of the loop
     zero_gc = torch.zeros(W_grid.shape[1], device=DEVICE)
@@ -202,6 +213,7 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
     spike_mean_sums = {name: 0.0 for name in (
         LAYER_GCA, LAYER_GCT, LAYER_PCA, LAYER_PCT, LAYER_AC, LAYER_MC)}
     active_fraction_sums = dict.fromkeys(spike_mean_sums, 0.0)
+    near_target_fraction_sums = dict.fromkeys(spike_mean_sums, 0.0)
     active_spike_sums = dict.fromkeys(spike_mean_sums, 0.0)
     active_neuron_windows = dict.fromkeys(spike_mean_sums, 0)
     layer_fitness_sums = dict.fromkeys(spike_mean_sums, 0.0)
@@ -305,9 +317,9 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
             mc = spikes[LAYER_MC].get("s").squeeze()          # (time, n_mc)
             ac = spikes[LAYER_AC].get("s").squeeze()
 
-            # Score each window separately: 50% participation, with active
-            # neurons individually close to target_spikes. Deviations cannot
-            # cancel across neurons or across windows.
+            # Score each neuron before averaging: a soft fraction firing near
+            # the target must approach 50%, and active neurons must fire well.
+            # Shift the product from [0, 1] to [-1, 1] for each window/layer.
             total_windows += 1
             for name, layer_spikes in (
                 (LAYER_GCA, gca), (LAYER_GCT, gct),
@@ -317,19 +329,20 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
                 counts = layer_spikes.float().reshape(-1, net.layers[name].n).sum(0)
                 active = counts > 0
                 active_fraction = active.float().mean().item()
-                participation_score = 1.0 - 2.0 * abs(active_fraction - 0.5)
                 active_counts = counts[active]
-                count_score = 0.0
-                if active_counts.numel():
-                    count_score = (
-                        1.0 - ((active_counts - target_spikes) / target_spikes).square()
-                    ).mean().item()
-                # Four times the original combined score: ideal +2, silence -2.
-                layer_fitness_sums[name] += 2.0 * (
-                    participation_score + count_score - 1.0
+                quality = torch.exp(
+                    -0.5 * ((counts - target_spikes) / spike_sigma).square()
+                ) * active.float()
+                near_target_fraction = quality.mean().item()
+                participation_score = max(
+                    0.0, min(1.0, 1.0 - 2.0 * abs(near_target_fraction - 0.5))
                 )
+                count_score = (quality.sum() / active.sum().clamp_min(1)).item()
+                combined = participation_score * count_score
+                layer_fitness_sums[name] += 2.0 * combined - 1.0
                 spike_mean_sums[name] += counts.mean().item()
                 active_fraction_sums[name] += active_fraction
+                near_target_fraction_sums[name] += near_target_fraction
                 active_spike_sums[name] += active_counts.sum().item()
                 active_neuron_windows[name] += active_counts.numel()
 
@@ -454,11 +467,13 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
             env.cycleOutFiles()
 
     # Average the already-computed window scores, not the counts before scoring.
+    # ignore gc
     selected_layers = {
         1: (LAYER_GCA, LAYER_GCT),
-        2: (LAYER_PCA, LAYER_PCT),
-        3: (LAYER_AC,),
-        4: (LAYER_MC,),
+        2: (LAYER_PCA,),
+        3: (LAYER_PCT,),
+        4: (LAYER_AC,),
+        5: (LAYER_MC,),
     }.get(reward_type)
     if selected_layers is not None:
         if total_windows == 0:
@@ -468,18 +483,31 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
         for name in selected_layers:
             mean_spikes = spike_mean_sums[name] / total_windows
             active_fraction = active_fraction_sums[name] / total_windows
+            near_target_fraction = near_target_fraction_sums[name] / total_windows
             active_mean = active_spike_sums[name] / max(1, active_neuron_windows[name])
             layer_fitness = layer_fitness_sums[name] / total_windows
             fitness += layer_fitness
+            if activity_summary is not None:
+                activity_summary[name] = {
+                    "active_fraction": float(active_fraction),
+                    "mean_spikes_active": float(active_mean),
+                    "mean_spikes_all": float(mean_spikes),
+                    "fitness": float(layer_fitness),
+                    "target_active": 0.5,
+                    "target_spikes": float(target_spikes),
+                    "windows": total_windows,
+                }
             summaries.append(
                 f"{name} active={active_fraction:.2%}, "
+                f"near_target_soft={near_target_fraction:.2%}, "
                 f"active_mean={active_mean:.4f} spikes/active-neuron/window, "
                 f"all_neuron_mean={mean_spikes:.4f} "
                 f"(fitness={layer_fitness:+.4f})"
             )
         print(
             f"[Activity fitness | {replay_prefix}] target_active=50%, "
-            f"target_spikes={target_spikes:g}/active-neuron/window | " + " | ".join(summaries)
+            f"target_spikes={target_spikes:g}/active-neuron/window, "
+            f"spike_sigma={spike_sigma:g} | " + " | ".join(summaries)
             + f" | Combined fitness={fitness:+.4f} | windows={total_windows}",
             flush=True,
         )
@@ -497,6 +525,10 @@ def do_task(param, task_args=None):
                   every architecture knob is read from.
     Returns {'fitnessScore': float, ...}.
     """
+    if args.trn_eps < 0:
+        raise ValueError("trn_eps must be nonnegative (0 skips training)")
+    if args.tst_eps <= 0:
+        raise ValueError("tst_eps must be positive to evaluate candidate fitness")
     # global OUT_FILE_PATH
 
     # # Per-candidate output folder: parallel agents must not share one.
@@ -514,7 +546,7 @@ def do_task(param, task_args=None):
 
     # ---- decode the scalar genes ------------------------------------------ #
     s_gc_pc1   = geneScalar(param, "scaler_gc_pc1")
-    s_gc_pc2   = geneScalar(param, "scaler_gc_pc2")
+    s_gc_pc2   = geneScalar(param, "scaler_gc_pc2", default=1.0)
     # Fixed baselines while downstream genes are omitted from the YAML.
     # Restoring a gene under param makes its candidate value take precedence.
     s_pc_ac1   = geneScalar(param, "scaler_pc_ac1", default=1.0)
@@ -525,6 +557,7 @@ def do_task(param, task_args=None):
 
     pc_tc_trace = geneScalar(param, "tc_trace", default=20.0)
     pc_tc_decay = geneScalar(param, "tc_decay", default=20.0)
+    pc_tc_threashold = geneScalar(param, "spike_threashold", default=-80.0)
 
 
     print(f"[gene] gc_pc={s_gc_pc1:.3f}/{s_gc_pc2:.3f}  "
@@ -594,13 +627,13 @@ def do_task(param, task_args=None):
     print(f"USED TC_DECAY: {pc_tc_decay:.3f} USED TC_TRACE: {pc_tc_trace:.3f}",flush=True)
 
     # agent place cells
-    pc_a = LIFNodes(n=args.n_pc, traces=True,
-                    rest=-64.0, reset=-70.0, thresh=-61.0,
+    pc_a = AdaptiveLIFNodes(n=args.n_pc, traces=True,
+                    rest=-64.0, reset=-70.0, thresh=pc_tc_threashold,
                     refrac=1, tc_decay=pc_tc_decay, tc_trace=pc_tc_trace,
                     lbound=args.pc_lbound)
     # target place cells
     pc_t = LIFNodes(n=args.n_pc, traces=True,
-                    rest=-64.0, reset=-70.0, thresh=-61.0,
+                    rest=-64.0, reset=-70.0, thresh=pc_tc_threashold,
                     refrac=1, tc_decay=pc_tc_decay, tc_trace=pc_tc_trace,
                     lbound=args.pc_lbound)
 
@@ -750,22 +783,27 @@ def do_task(param, task_args=None):
     )
     environment.reset()
 
-    print("Training:")
     train_diagnostics, test_diagnostics = [], []
     environment.addFileSuffix("train")
-    train_fitness = runSimulator(
-        net, environment, spikes, args.trn_eps, W_grid, peak,
-        feat_ac_mc, gran=args.granularity,
-        rfname=genFileName("rew", "train"), pfname=genFileName("perf", "train"),
-        weight_features=weight_features, render_replays=args.render_replays,
-        render_every=args.render_every, replay_fps=args.replay_fps,
-        replay_prefix="replay_train", view_r=args.view_r, dim=dim,
-        diagnostics=train_diagnostics, reward_type=2
-    )
+    train_fitness = None
+    if args.trn_eps > 0:
+        print("Training:")
+        train_fitness = runSimulator(
+            net, environment, spikes, args.trn_eps, W_grid, peak,
+            feat_ac_mc, gran=args.granularity,
+            rfname=genFileName("rew", "train"), pfname=genFileName("perf", "train"),
+            weight_features=weight_features, render_replays=args.render_replays,
+            render_every=args.render_every, replay_fps=args.replay_fps,
+            replay_prefix="replay_train", view_r=args.view_r, dim=dim,
+            diagnostics=train_diagnostics, reward_type=2
+        )
+    else:
+        print("Training skipped (trn_eps=0); evaluating initial weights.", flush=True)
     
     net.learning = False
     print("Testing:")
     environment.changeFileSuffix("train", "test")
+    test_activity = {}
     fitness = runSimulator(
         net, environment, spikes, args.tst_eps, W_grid, peak,
         feat_ac_mc, gran=args.granularity,
@@ -773,7 +811,7 @@ def do_task(param, task_args=None):
         weight_features=weight_features, render_replays=args.render_replays,
         render_every=args.render_every, replay_fps=args.replay_fps,
         replay_prefix="replay_test", view_r=args.view_r, dim=dim,
-        diagnostics=test_diagnostics, reward_type=2
+        diagnostics=test_diagnostics, reward_type=2, activity_summary=test_activity
     )
 
     print(f"RETURNED FITNESS: {fitness}", flush=True)
@@ -781,8 +819,9 @@ def do_task(param, task_args=None):
     # task_dotTracing.main() indexes outP['fitnessScore'], so return a dict.
     return {
         "fitnessScore": float(fitness),
-        "train_fitness": float(train_fitness),
-        "train_episodes": train_diagnostics,
+        "layer_activity": test_activity,
+        # "train_fitness": float(train_fitness),
+        # "train_episodes": train_diagnostics,
         "test_episodes": test_diagnostics,
         "ac_active_fraction": float(np.mean([e["ac_active_fraction"] for e in test_diagnostics])) if test_diagnostics else None,
         "ac_all_episodes_in_band": all(e["ac_in_band"] for e in test_diagnostics) if test_diagnostics else None,
