@@ -826,4 +826,3 @@ class difEvoInit():
 
     def finlized(self,args):
         None
-

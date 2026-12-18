@@ -1739,6 +1739,12 @@ class ChunkedGeneHistoryLoader:
                 
                 # Flush remaining buffers
                 if batch_clustering:
+                    # First fit must see at least n_clusters samples; with very
+                    # few top-K genes, shrink K before the only fit.
+                    if not hasattr(mbkmeans, 'cluster_centers_') and len(batch_clustering) < mbkmeans.n_clusters:
+                        mbkmeans.set_params(n_clusters=len(batch_clustering))
+                        n_clusters = len(batch_clustering)
+                        print(f"    [K-select] only {n_clusters} top-K genes, K reduced to {n_clusters}", flush=True)
                     mbkmeans.partial_fit(np.array(batch_clustering, dtype=np.float32))
                 if batch_fitness_stats and fitness_scaler:
                     fitness_scaler.collect_phase_2_statistics(batch_fitness_stats)
@@ -1986,19 +1992,27 @@ class ChunkedGeneHistoryLoader:
         method = random.choice(['sqrt', 'elbow', 'silhouette'])
         
         # Limit eval sample for speed
-        eval_size = min(5000, max(100, len(sample_genes)))
+        eval_size = min(5000, len(sample_genes))
         if len(sample_genes) > eval_size:
             eval_idx = np.random.choice(len(sample_genes), eval_size, replace=False)
             eval_data = sample_genes[eval_idx]
         else:
             eval_data = sample_genes
         
+        # KMeans needs k <= n_samples; silhouette needs 2 <= k <= n_samples - 1.
+        # Small samples (early generations, small populations) cannot support
+        # elbow or silhouette, so fall back to the sqrt rule.
+        if method in ('elbow', 'silhouette') and eval_size < 4:
+            method = 'sqrt'
+        # Exclusive upper bound, same as before for large samples, never above n-1.
+        k_upper = min(15, max(3, int(np.sqrt(eval_size))), eval_size)
+        
         if method == 'sqrt':
             n_clusters = max(2, int(np.sqrt(temp_top_k_count)))
             print(f"    [K-select] sqrt → {n_clusters}", flush=True)
         
         elif method == 'elbow':
-            k_range = list(range(2, min(15, max(3, int(np.sqrt(eval_size))))))
+            k_range = list(range(2, k_upper))
             inertias = [
                 KMeans(n_clusters=k, n_init=2, random_state=42, verbose=0)
                 .fit(eval_data).inertia_ 
@@ -2011,7 +2025,7 @@ class ChunkedGeneHistoryLoader:
             print(f"    [K-select] elbow → {n_clusters}", flush=True)
         
         else:  # silhouette
-            k_range = list(range(2, min(15, max(3, int(np.sqrt(eval_size))))))
+            k_range = list(range(2, k_upper))
             best_k, best_score = 2, -1
             for k in k_range:
                 km = KMeans(n_clusters=k, n_init=2, random_state=42, verbose=0)
@@ -2021,6 +2035,8 @@ class ChunkedGeneHistoryLoader:
             n_clusters = best_k
             print(f"    [K-select] silhouette(score={best_score:.3f}) → {n_clusters}", flush=True)
         
+        # Never ask for more clusters than there are top-K genes.
+        n_clusters = max(1, min(n_clusters, int(temp_top_k_count)))
         return n_clusters
 
     def clear_cache(self, cache_key: str = None):

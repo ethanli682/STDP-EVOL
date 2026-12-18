@@ -29,7 +29,7 @@ from bindsnet.network import Network
 from bindsnet.network.monitors import Monitor
 from bindsnet.network.nodes import AdaptiveLIFNodes, Input, LIFNodes
 from bindsnet.network.topology import MulticompartmentConnection
-from bindsnet.network.topology_features import Weight, Mask
+from bindsnet.network.topology_features import Weight
 
 def str2bool(v):
     if isinstance(v, bool):
@@ -45,12 +45,12 @@ parser = argparse.ArgumentParser()
 # task / env
 parser.add_argument("--steps", type=int, default=100)
 parser.add_argument("--seed", type=int, default=0)
-parser.add_argument("--env_seed", type=int, default=None)  # optional reproducible environment (0 means wall-clock in DotSimulator)
+parser.add_argument("--env_seed", type=int, default=None)  # first episode seed (defaults to 1)
 parser.add_argument("--dim", type=int, default=28)
 parser.add_argument("--granularity", type=int, default=100)
 parser.add_argument("--dt", type=float, default=1.0)
-parser.add_argument("--trn_eps", type=int, default=0)
-parser.add_argument("--tst_eps", type=int, default=3)
+parser.add_argument("--trn_eps", type=int, default=5)
+parser.add_argument("--tst_eps", type=int, default=5)
 parser.add_argument("--decay", type=int, default=4)
 parser.add_argument("--herrs", type=int, default=0)
 parser.add_argument("--diag", type=str2bool, default=False)
@@ -68,9 +68,9 @@ parser.add_argument("--make_sparse", type=str2bool, default=False)
 
 # rendering 
 parser.add_argument("--render_replays", type=str2bool, default=True)
-parser.add_argument("--render_every", type=int, default=1)
+parser.add_argument("--render_every", type=int, default=5)
 parser.add_argument("--replay_fps", type=int, default=20)
-parser.add_argument("--plot_every", type=int, default=1)
+parser.add_argument("--plot_every", type=int, default=5)
 # Raster replays: for every episode that gets an env GIF, also emit a spike-raster
 # GIF with one frame per decision, plus a whole-episode raster timeline PNG.
 parser.add_argument("--raster_replays", type=str2bool, default=True)
@@ -195,7 +195,7 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
                  weight_features=None, render_replays=True, render_every=25,
                  replay_fps=20, replay_prefix="replay", view_r=14,
                  dim=28, diagnostics=None, reward_type=2, target_spikes=8.0,
-                 activity_summary=None, spike_sigma=2.0):
+                 activity_summary=None, spike_sigma=2.0, start_seed=1):
     if episodes <= 0:
         raise ValueError("runSimulator requires at least one episode; skip disabled phases in do_task")
     if not np.isfinite(target_spikes) or target_spikes <= 0:
@@ -225,6 +225,7 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
         visible_steps = 0                          # how often the target was in view
         rewards = np.zeros(env.timesteps)
         net.reset_state_variables()
+        env.seed = start_seed + ep
         env.reset()
         done = False
 
@@ -270,12 +271,12 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
             # agent row+col after the step
             cr, cc = env.netDot.row[0], env.netDot.col[0]
 
-            # calc change in dist
-            curr_dist = np.hypot(cr - tr, cc - tc)
+            # On an intercept, the agent has reached the target before teleporting.
+            curr_dist = 0.0 if intercept else np.hypot(cr - tr, cc - tc)
             r = prev_dist - curr_dist
 
             if intercept:
-                r += 10.0
+                r += 20.0
 
             sum_reward += r
                 
@@ -321,30 +322,30 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
             # the target must approach 50%, and active neurons must fire well.
             # Shift the product from [0, 1] to [-1, 1] for each window/layer.
             total_windows += 1
-            for name, layer_spikes in (
-                (LAYER_GCA, gca), (LAYER_GCT, gct),
-                (LAYER_PCA, pca), (LAYER_PCT, pct),
-                (LAYER_AC, ac), (LAYER_MC, mc),
-            ):
-                counts = layer_spikes.float().reshape(-1, net.layers[name].n).sum(0)
-                active = counts > 0
-                active_fraction = active.float().mean().item()
-                active_counts = counts[active]
-                quality = torch.exp(
-                    -0.5 * ((counts - target_spikes) / spike_sigma).square()
-                ) * active.float()
-                near_target_fraction = quality.mean().item()
-                participation_score = max(
-                    0.0, min(1.0, 1.0 - 2.0 * abs(near_target_fraction - 0.5))
-                )
-                count_score = (quality.sum() / active.sum().clamp_min(1)).item()
-                combined = participation_score * count_score
-                layer_fitness_sums[name] += 2.0 * combined - 1.0
-                spike_mean_sums[name] += counts.mean().item()
-                active_fraction_sums[name] += active_fraction
-                near_target_fraction_sums[name] += near_target_fraction
-                active_spike_sums[name] += active_counts.sum().item()
-                active_neuron_windows[name] += active_counts.numel()
+            # for name, layer_spikes in (
+            #     (LAYER_GCA, gca), (LAYER_GCT, gct),
+            #     (LAYER_PCA, pca), (LAYER_PCT, pct),
+            #     (LAYER_AC, ac), (LAYER_MC, mc),
+            # ):
+            #     counts = layer_spikes.float().reshape(-1, net.layers[name].n).sum(0)
+            #     active = counts > 0
+            #     active_fraction = active.float().mean().item()
+            #     active_counts = counts[active]
+            #     quality = torch.exp(
+            #         -0.5 * ((counts - target_spikes) / spike_sigma).square()
+            #     ) * active.float()
+            #     near_target_fraction = quality.mean().item()
+            #     participation_score = max(
+            #         0.0, min(1.0, 1.0 - 2.0 * abs(near_target_fraction - 0.5))
+            #     )
+            #     count_score = (quality.sum() / active.sum().clamp_min(1)).item()
+            #     combined = participation_score * count_score
+            #     layer_fitness_sums[name] += 2.0 * combined - 1.0
+            #     spike_mean_sums[name] += counts.mean().item()
+            #     active_fraction_sums[name] += active_fraction
+            #     near_target_fraction_sums[name] += near_target_fraction
+            #     active_spike_sums[name] += active_counts.sum().item()
+            #     active_neuron_windows[name] += active_counts.numel()
 
             # get the action from the most active motor cell population
             action = wtaAction(mc, env.action_space.n, rng)
@@ -402,7 +403,8 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
         #     ac_penalty = args.ac_penalty * max(AC_LO - ac_frac, ac_frac - AC_HI)
         #     ac_penalty_sum += ac_penalty
         #     out_of_range_cnter += 1
-        # perf = sum_reward/100
+        perf = sum_reward / 100
+        past_performances.append(perf)
         # if diagnostics is not None:
         #     diagnostics.append({
         #         "episode": ep, "steps": step, "ac_active_fraction": ac_frac,
@@ -466,52 +468,52 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
         if ep % args.fcycle == 0:
             env.cycleOutFiles()
 
-    # Average the already-computed window scores, not the counts before scoring.
-    # ignore gc
-    selected_layers = {
-        1: (LAYER_GCA, LAYER_GCT),
-        2: (LAYER_PCA,),
-        3: (LAYER_PCT,),
-        4: (LAYER_AC,),
-        5: (LAYER_MC,),
-    }.get(reward_type)
-    if selected_layers is not None:
-        if total_windows == 0:
-            raise ValueError("Cannot calculate spike-count fitness without decision windows")
-        fitness = 0.0
-        summaries = []
-        for name in selected_layers:
-            mean_spikes = spike_mean_sums[name] / total_windows
-            active_fraction = active_fraction_sums[name] / total_windows
-            near_target_fraction = near_target_fraction_sums[name] / total_windows
-            active_mean = active_spike_sums[name] / max(1, active_neuron_windows[name])
-            layer_fitness = layer_fitness_sums[name] / total_windows
-            fitness += layer_fitness
-            if activity_summary is not None:
-                activity_summary[name] = {
-                    "active_fraction": float(active_fraction),
-                    "mean_spikes_active": float(active_mean),
-                    "mean_spikes_all": float(mean_spikes),
-                    "fitness": float(layer_fitness),
-                    "target_active": 0.5,
-                    "target_spikes": float(target_spikes),
-                    "windows": total_windows,
-                }
-            summaries.append(
-                f"{name} active={active_fraction:.2%}, "
-                f"near_target_soft={near_target_fraction:.2%}, "
-                f"active_mean={active_mean:.4f} spikes/active-neuron/window, "
-                f"all_neuron_mean={mean_spikes:.4f} "
-                f"(fitness={layer_fitness:+.4f})"
-            )
-        print(
-            f"[Activity fitness | {replay_prefix}] target_active=50%, "
-            f"target_spikes={target_spikes:g}/active-neuron/window, "
-            f"spike_sigma={spike_sigma:g} | " + " | ".join(summaries)
-            + f" | Combined fitness={fitness:+.4f} | windows={total_windows}",
-            flush=True,
-        )
-        return float(fitness)
+    # # Average the already-computed window scores, not the counts before scoring.
+    # # ignore gc
+    # selected_layers = {
+    #     1: (LAYER_GCA, LAYER_GCT),
+    #     2: (LAYER_PCA,),
+    #     3: (LAYER_PCT,),
+    #     4: (LAYER_AC,),
+    #     5: (LAYER_MC,),
+    # }.get(reward_type)
+    # if selected_layers is not None:
+    #     if total_windows == 0:
+    #         raise ValueError("Cannot calculate spike-count fitness without decision windows")
+    #     fitness = 0.0
+    #     summaries = []
+    #     for name in selected_layers:
+    #         mean_spikes = spike_mean_sums[name] / total_windows
+    #         active_fraction = active_fraction_sums[name] / total_windows
+    #         near_target_fraction = near_target_fraction_sums[name] / total_windows
+    #         active_mean = active_spike_sums[name] / max(1, active_neuron_windows[name])
+    #         layer_fitness = layer_fitness_sums[name] / total_windows
+    #         fitness += layer_fitness
+    #         if activity_summary is not None:
+    #             activity_summary[name] = {
+    #                 "active_fraction": float(active_fraction),
+    #                 "mean_spikes_active": float(active_mean),
+    #                 "mean_spikes_all": float(mean_spikes),
+    #                 "fitness": float(layer_fitness),
+    #                 "target_active": 0.5,
+    #                 "target_spikes": float(target_spikes),
+    #                 "windows": total_windows,
+    #             }
+    #         summaries.append(
+    #             f"{name} active={active_fraction:.2%}, "
+    #             f"near_target_soft={near_target_fraction:.2%}, "
+    #             f"active_mean={active_mean:.4f} spikes/active-neuron/window, "
+    #             f"all_neuron_mean={mean_spikes:.4f} "
+    #             f"(fitness={layer_fitness:+.4f})"
+    #         )
+    #     print(
+    #         f"[Activity fitness | {replay_prefix}] target_active=50%, "
+    #         f"target_spikes={target_spikes:g}/active-neuron/window, "
+    #         f"spike_sigma={spike_sigma:g} | " + " | ".join(summaries)
+    #         + f" | Combined fitness={fitness:+.4f} | windows={total_windows}",
+    #         flush=True,
+    #     )
+    #     return float(fitness)
     return sum(past_performances)/len(past_performances)
 
 # called from task_dottracing
@@ -671,20 +673,16 @@ def run_simulation(param):
         source=LAYER_AC, target=LAYER_AC)
 
     # association to motor layer, the only learning layer
-    ac_mc_gen = torch.Generator(device="cpu").manual_seed(4)
-    ac_mc_mask_gen = (torch.rand(args.ac, n_mc, generator=ac_mc_gen)
-                      < 0.7).to(DEVICE)
-
-    ac_mc_mask = Mask(name='ac_mc_mask', value=ac_mc_mask_gen)
-
-    # every existing synapse starts at ac_mc_init; MSTDPET shapes them from there
-    W_ac_mc = ac_mc_mask_gen * args.ac_mc_init * 0.25 # orig 0.5
- 
-    feat_ac_mc = Weight(name="w_ac_mc", value=W_ac_mc, range=[0,5],
+    # Each AC neuron has one initial weight per action, shared at initialization
+    # by all motor neurons in that action's population.
+    ac_action_weights = geneArray(param, "w_ac_mc", args.ac * moveChoices)
+    W_ac_mc = torch.as_tensor(ac_action_weights, device=DEVICE).reshape(args.ac, moveChoices)
+    W_ac_mc = W_ac_mc.repeat_interleave(args.mc_pop, dim=1)
+    feat_ac_mc = Weight(name="w_ac_mc", value=W_ac_mc, range=[0,1],
                         learning_rule=MSTDPET, nu=[args.nu, args.nu])
     net.add_connection(
         MulticompartmentConnection(source=ac, target=mc,
-                                   pipeline=[feat_ac_mc,ac_mc_mask], device=DEVICE),
+                                   pipeline=[feat_ac_mc], device=DEVICE),
         source=LAYER_AC, target=LAYER_MC)
 
     # MOTOR opponent inhibition (MC -> MC, frozen)
@@ -718,6 +716,7 @@ def run_simulation(param):
                                 time=int(args.granularity / args.dt), device=DEVICE)
         net.add_monitor(spikes[layer], name=layer)
  
+    start_seed = 1 if args.env_seed is None else args.env_seed
     env_options = {} if args.env_seed is None else {"seed": args.env_seed}
     environment = DotSimulator(
         args.steps, decay=args.decay, herrs=args.herrs, diag=args.diag,
@@ -731,17 +730,16 @@ def run_simulation(param):
     train_diagnostics, test_diagnostics = [], []
     environment.addFileSuffix("train")
     train_fitness = None
-    if args.trn_eps > 0:
-        print("Training:")
-        train_fitness = runSimulator(
-            net, environment, spikes, args.trn_eps, W_grid, peak,
-            feat_ac_mc, gran=args.granularity,
-            rfname=genFileName("rew", "train"), pfname=genFileName("perf", "train"),
-            weight_features=weight_features, render_replays=args.render_replays,
-            render_every=args.render_every, replay_fps=args.replay_fps,
-            replay_prefix="replay_train", view_r=args.view_r, dim=dim,
-            diagnostics=train_diagnostics, reward_type=2
-        )
+    print("Training:")
+    train_fitness = runSimulator(
+        net, environment, spikes, args.trn_eps, W_grid, peak,
+        feat_ac_mc, gran=args.granularity,
+        rfname=genFileName("rew", "train"), pfname=genFileName("perf", "train"),
+        weight_features=weight_features, render_replays=args.render_replays,
+        render_every=args.render_every, replay_fps=args.replay_fps,
+        replay_prefix="replay_train", view_r=args.view_r, dim=dim,
+        diagnostics=train_diagnostics, reward_type=2, start_seed=start_seed
+    )
     
     net.learning = False
     print("Testing the model:")
@@ -754,13 +752,23 @@ def run_simulation(param):
         weight_features=weight_features, render_replays=args.render_replays,
         render_every=args.render_every, replay_fps=args.replay_fps,
         replay_prefix="replay_test", view_r=args.view_r, dim=dim,
-        diagnostics=test_diagnostics, reward_type=2, activity_summary=test_activity
+        diagnostics=test_diagnostics, reward_type=2, activity_summary=test_activity,
+        start_seed=start_seed + args.trn_eps
     )
 
     print(f"RETURNED FITNESS: {fitness}", flush=True)
 
     # task_dotTracing.main() indexes outP['fitnessScore'], so return a dict.
-    
+    return {
+        "fitnessScore": float(fitness),
+        "layer_activity": test_activity,
+        # "train_fitness": float(train_fitness),
+        # "train_episodes": train_diagnostics,
+        "test_episodes": test_diagnostics,
+        "ac_active_fraction": float(np.mean([e["ac_active_fraction"] for e in test_diagnostics])) if test_diagnostics else None,
+        "ac_all_episodes_in_band": all(e["ac_in_band"] for e in test_diagnostics) if test_diagnostics else None,
+        # "out_path": OUT_FILE_PATH,
+    }
 
 
 def plotWeightGraphs(weight_features, ep, out_path=None):

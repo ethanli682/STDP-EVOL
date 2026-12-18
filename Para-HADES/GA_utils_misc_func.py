@@ -484,3 +484,29 @@ def extract_chunk_to_tensors(
         return genes_tensor, fitness_tensor, weights_tensor, idx
 
 #------------------------------
+
+# ---------------------------------------------------------------------------
+# GPU device helpers: NVIDIA (cuda) or Intel (xpu, Aurora), else CPU.
+# ---------------------------------------------------------------------------
+def pick_device(use_gpu):
+    """cuda if asked for and present, else xpu (Intel GPU) if present, else cpu."""
+    if use_gpu:
+        if torch.cuda.is_available():
+            return torch.device('cuda')
+        if hasattr(torch, 'xpu') and torch.xpu.is_available():
+            return torch.device('xpu')
+    return torch.device('cpu')
+
+
+def gpu_backend(device):
+    """torch.cuda or torch.xpu for a GPU device that is present; None for cpu."""
+    backend = getattr(torch, getattr(device, 'type', 'cpu'), None) if getattr(device, 'type', 'cpu') in ('cuda', 'xpu') else None
+    if backend is not None and backend.is_available():
+        return backend
+    return None
+
+
+def empty_device_cache(device):
+    backend = gpu_backend(device)
+    if backend is not None and hasattr(backend, 'empty_cache'):   # some older xpu builds lack it
+        backend.empty_cache()

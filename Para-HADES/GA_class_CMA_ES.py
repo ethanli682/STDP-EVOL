@@ -4,6 +4,7 @@ import os
 import pickle
 import numpy as np
 import torch
+from GA_utils_misc_func import pick_device
 import math
 from typing import List, Dict, Optional, Any
 
@@ -460,8 +461,7 @@ def createCandidateGene_CMA_ES(
     # Cap on stored unbounded coordinates (sparse) used by 'transform'.
     geno_map_max_values = int(config.get('geno_map_max_values', 5_000_000))
 
-    use_gpu = getattr(args, 'gpu', False) and torch.cuda.is_available()
-    device = torch.device('cuda' if use_gpu else 'cpu')
+    device = pick_device(getattr(args, 'gpu', False))   # cuda, xpu (Intel) or cpu
 
     n = int(EA_Class.geneLength)
     gene_min = getattr(EA_Class, 'geneMin', -1.0)

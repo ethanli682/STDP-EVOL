@@ -13,7 +13,7 @@ from GA_utils_misc_func import pickle_loads_compat
 import numpy as np
 
 # main dot tracing task in this file
-import dot_tracingtask
+import dot_trace_manual
 from GA_utils_activity import average_activity_reports
 
 # Import the unified plotting system
@@ -44,7 +44,7 @@ def run_task(param, args):
     #------------------------Task Start--------------------------------------
     #calls the file with simulation
     try:
-        outP = dot_tracingtask.do_task(param, args)
+        outP = dot_trace_manual.run_simulation(param)
     except Exception as exc:
         print(f"Task - candidate FAILED: {exc}", flush=True)
         traceback.print_exc()
@@ -82,9 +82,9 @@ def main(args):
         candidate_label = (
             f"Agent {args.agent_idx} | candidate {gene_num + 1}/{len(params_config)}"
         )
-        print(f"\n[{candidate_label}] Parameters:\n"
-              f"{pformat(params_config[gene_num].get('param', {}), sort_dicts=False)}",
-              flush=True)
+        # print(f"\n[{candidate_label}] Parameters:\n"
+        #       f"{pformat(params_config[gene_num].get('param', {}), sort_dicts=False)}",
+        #       flush=True)
         fitness = []
         activity_reports = []
         for test in range(args.total_test_with_same_param):

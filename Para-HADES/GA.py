@@ -18,6 +18,7 @@ import math
 import random
 
 from slurmHPCHelper import *
+from pbsHPCHelper import *
 from GA_utils_misc_func import fast_converter, pickle_loads_compat
 from GA_class import *
 from GA_class_RevFF import *
@@ -25,11 +26,10 @@ from GA_utils_history_loader import *
 from GA_utils_plotting import *
 from GA_utils_diversity_calc import *
 from GA_utils_framed_records import FramedRecordWriter, framed_paths_from_csv
-from GA_utils_activity import record_best_activity
-                 
 
 dispatch_skipped_no_candidates = 0
-
+# number of genes the next task job evaluates; sets the PBS walltime (pbsHPCHelper.pbs_walltime)
+currentTaskGeneNum = 0
 
 def save(obj, file_name):
     with open(file=file_name, mode='wb')as f:
@@ -164,10 +164,9 @@ def safe_pickle_loads_isolated(payload, timeout_sec=30):
 
     return data
 
-# todo: add the currevo to part 2's call to run
-def run(args, self=False, exc=False, params=None,curr_evo=0):
+def run(args, self=False, exc=False, params=None):
     global dispatch_skipped_no_candidates
-    
+
     # OVERloading agent_counter
     args.agent_counter = str(args.agent_counter) + '.' + str(args.epoch)
     
@@ -183,6 +182,7 @@ def run(args, self=False, exc=False, params=None,curr_evo=0):
             '--total_testsGene_with_same_agent', str(args.total_testsGene_with_same_agent),
             '--gpu', 'True' if args.gpu else 'False',
             '--slurm', 'True' if args.slurm else 'False',
+            *scheduler_flags(args),
             '--parallel', 'True' if args.parallel else 'False',
             '--taskFilename', '"' + args.taskFilename + '"' if args.parallel else args.taskFilename,
             '--evolutionTarget', str(args.evolutionTarget),
@@ -200,6 +200,7 @@ def run(args, self=False, exc=False, params=None,curr_evo=0):
                 '--total_testsGene_with_same_agent', str(args.total_testsGene_with_same_agent),
                 '--gpu', 'True' if args.gpu else 'False',
                 '--slurm', 'True' if args.slurm else 'False',
+                *scheduler_flags(args),
                 '--parallel', 'True' if args.parallel else 'False',
                 '--evolutionTarget', str(args.evolutionTarget),
                 '--paramFile', args.paramFile,
@@ -246,15 +247,20 @@ def run(args, self=False, exc=False, params=None,curr_evo=0):
             # Absent from the yaml -> 'singularity' -> unchanged behavior for every existing run.
             run_mode=params['main']['Main_resource'].get('run_mode', 'singularity') if self else params['main']['Task_resource'].get('run_mode', 'singularity'),
             command="python3 " + str(run_process).replace('[','').replace(']','').replace('\', \'',' ').replace('\'',''),
-            nextTask=temp_file
+            nextTask=temp_file,
         )
     
         if exc:
             SubmitJob(script, temp_file)
         else:
-            with open(temp_file, 'wt') as f:
-                f.write(script)
-                f.flush()
+            WriteScriptAtomic(temp_file, script)
+
+    elif args.pbs or args.balsam:
+        # an agent restart (self) gets the fixed agent walltime; a task job gets time per gene
+        SubmitSchedulerJob(args, params, run_process, 'A_GA_' if self else 'T_GA_', agent_job=self,
+                           log_resource='Main_resource' if self else 'Task_resource',
+                           genes_per_job=currentTaskGeneNum * max(1, int(args.total_test_with_same_param)))
+
     else:
         temp = run_process
         run_process = ['python3']
@@ -297,7 +303,18 @@ def signal_handler_SIGTERM(sig, frame):
             except Exception as e:
                 print(f'SIGTERM handler: pid={pid} params fallback failed: {e}', flush=True)
 
-        if sig_args is None or sig_params is None:
+        if sig_args is not None and getattr(sig_args, 'slurm', False):
+            # Under SLURM the job script owns restarts: '--requeue' brings back a
+            # preempted job and the USR1 walltime handler requeues it. Submitting
+            # a fresh copy here as well left two chains for one agent (both
+            # writing the same script and candidate files) and revived jobs the
+            # user had scancel'ed (2026-10-18).
+            print(f'SIGTERM handler: pid={pid} slurm job; restart is left to SLURM requeue, not resubmitting', flush=True)
+        elif sig_args is not None and (getattr(sig_args, 'pbs', False) or getattr(sig_args, 'balsam', False)) \
+                and not restart_on_stop(sig_args, sig_params):
+            print(f'SIGTERM handler: pid={pid} PBS/Balsam job; restart is left to the scheduler '
+                  f'(restart_on_stop is false in the yaml), not resubmitting', flush=True)
+        elif sig_args is None or sig_params is None:
             print(f'SIGTERM handler: pid={pid} missing runtime context, cannot requeue', flush=True)
         else:
             run(args=copy.copy(sig_args), self=True, exc=True, params=sig_params.copy())
@@ -384,6 +401,7 @@ def _dispatch_evolution_algorithm(args, ea, build_in_params, number_of_candidate
 
 def main(args):
     global params_config
+    global currentTaskGeneNum
     while(True):
 
         if args.part == 1: # init and spawn process
@@ -521,13 +539,19 @@ def main(args):
 
             print(f"GA - Part 1 - Total tasks per agent: {total_tasks_per_agent} (source: {'evolution' if use_evolution else 'random'})", flush=True)
 
-            # When using evolution, keep genePopulation in memory and reuse it across all
-            # agents so the history is loaded once (not 50×). Filter out None-fitness
-            # entries that were used only for epoch detection.
-            reusable_gene_population = None
-            if use_evolution:
-                reusable_gene_population = [g for g in genePopulation if g.get('fitnessScore') is not None]
-                print(f"GA - Part 1 - Reusing cached gene population across all agents (size={len(reusable_gene_population)})", flush=True)
+            # genePopulation is NOT handed to the evolution algorithms. It was loaded
+            # above with required_keys_and_types=['fitnessScore','epoch','iteration','loss']
+            # for epoch detection only, and ChunkedGeneHistoryLoader._extract_required_data
+            # keeps ONLY the listed keys -- so every record here has no 'gene' at all.
+            # Passing it in made CMA_ES/SNES/OpenAI_ES/EA_Heb raise KeyError 'gene', swallow
+            # it, and sample from a never-updated state (silent random search that still
+            # printed healthy-looking algorithm logs), and made plain GA crash outright.
+            # Adding 'gene' to that key list is the wrong fix: it would hold every gene of
+            # every epoch in RAM (~63 KB per record as a python float list).
+            # With genePopulation=None each algorithm instead takes its own disk-streaming
+            # path -- the SAME path Part 2 uses every generation, which reads a bounded
+            # top-scoring slice in chunks. Cost: history is indexed once per agent rather
+            # than once in total; the per-agent index is cached under running/.
             del genePopulation
 
             for args.agent_idx in tqdm(agents):
@@ -540,7 +564,6 @@ def main(args):
                         args, ea,
                         build_in_params=build_in_params_default,
                         number_of_candidate_genes=total_tasks_per_agent,
-                        genePopulation=reusable_gene_population,
                     )
                     for idx in range(total_tasks_per_agent):
                         gene = gene_candidates[idx]
@@ -582,6 +605,7 @@ def main(args):
                 elif ea.geneFormat == 'pickle':
                     _atomic_write_zstd_pickle(args.path + "/running/" + str(args.agent_idx) + '.newMember.pkl', param)
 
+                currentTaskGeneNum = len(param)
                 run(args=copy.copy(args), self=False, exc=True, params=temp_copy_params_config)
                 if args.parallel:
                     time.sleep(5)  # slight delay to avoid overwhelming the system
@@ -590,11 +614,11 @@ def main(args):
             del temp_copy_params_config
 
             print("GA - Part 1 - Done", flush=True)
-            if args.parallel or args.slurm:
+            if args.parallel or args.slurm or args.pbs or args.balsam:
                 return
 
         if args.part == 2: # individual run # summrize individual run
-            agents = [args.agent_idx] if (args.parallel or args.slurm) else np.random.choice(args.num_of_agents, args.num_of_agents, replace=False)
+            agents = [args.agent_idx] if (args.parallel or args.slurm or args.pbs or args.balsam) else np.random.choice(args.num_of_agents, args.num_of_agents, replace=False)
             has_any_valid_fitness = False
 
             # Load the orchestrator state once per Part 2 invocation rather than per agent.
@@ -663,7 +687,7 @@ def main(args):
                 skipped_malformed_records = 0
                 skipped_invalid_fitness_records = 0
                 valid_fitness_records = 0
-                activity_candidates = []
+                filled_missing_build_in_param = 0
 
                 # Optional task-supplied fitness post-processor (see
                 # _load_post_fitness_hook). Loaded once per Part 2.
@@ -743,7 +767,10 @@ def main(args):
                         reportParam['iteration'] = args.agent_counter
 
                         if 'build_in_param' not in reportParam:
-                            skipped_malformed_records += 1
+                            # The record is KEPT with defaults filled in, so it must
+                            # not be counted as malformed/skipped -- that made the
+                            # SkipCounter line report drops that never happened.
+                            filled_missing_build_in_param += 1
                             reportParam['build_in_param'] = ea.bulidin_params()
 
                         returned_build_in_params.append(reportParam['build_in_param'])
@@ -773,8 +800,6 @@ def main(args):
                         # log entries, causing a single lucky outlier seed to promote the
                         # gene to elite status N times — corrupting all optimizer histories.
                         _write_entry = reportParam.copy()
-                        _write_entry['candidate_batch_index'] = rep_n + 1
-                        activity_candidates.append(_write_entry)
                         # fitnessScore is already the mean; raw_scores retains per-seed data.
 
                         if ea.geneFormat == 'json':
@@ -802,27 +827,8 @@ def main(args):
                 if framed_writer is not None:
                     framed_writer.close()
 
-                activity_count = sum(bool(c.get('layer_activity')) for c in activity_candidates)
                 print(
-                    f"[Activity plots] Agent {args.agent_idx}: "
-                    f"{activity_count}/{len(activity_candidates)} valid candidates have layer_activity; "
-                    f"output directory={os.path.abspath(os.path.join(args.path, 'graphs'))}",
-                    flush=True,
-                )
-                if activity_count:
-                    record_best_activity(args, activity_candidates)
-                elif activity_candidates:
-                    print(
-                        "[Activity plots] Skipped: task reports contain no layer_activity. "
-                        "Check that the running task_dotTracing.py and dot_tracingtask.py "
-                        "include activity reporting.",
-                        flush=True,
-                    )
-                else:
-                    print("[Activity plots] Skipped: no valid candidate results were processed.", flush=True)
-
-                print(
-                    f"GA - Part 2 - Agent - {args.agent_idx} - SkipCounter unreadable_reports={skipped_unreadable_reports} malformed_records={skipped_malformed_records} invalid_fitness_records={skipped_invalid_fitness_records} no_candidate_dispatch={dispatch_skipped_no_candidates}",
+                    f"GA - Part 2 - Agent - {args.agent_idx} - SkipCounter unreadable_reports={skipped_unreadable_reports} malformed_records={skipped_malformed_records} invalid_fitness_records={skipped_invalid_fitness_records} filled_build_in_param={filled_missing_build_in_param} no_candidate_dispatch={dispatch_skipped_no_candidates}",
                     flush=True,
                 )
 
@@ -994,7 +1000,8 @@ def main(args):
                 print("GA - Part 2 - Agent - " + str(args.agent_idx) + " - Spwanning agents -  Pass 3", flush=True)
 
                 # run the next task
-                if args.parallel or args.slurm:
+                if args.parallel or args.slurm or args.pbs or args.balsam:
+                    currentTaskGeneNum = len(newParam)
                     if valid_fitness_records > 0:
                         args.agent_counter += 1
                     if args.agent_counter < args.numOFgenerations:
@@ -1016,7 +1023,7 @@ def main(args):
         if args.agent_counter >= args.numOFgenerations:
             break
 
-        if (args.parallel or args.slurm):
+        if (args.parallel or args.slurm or args.pbs or args.balsam):
             break
         else:
             run(args=copy.copy(args), self=False, params=params_config.copy())
@@ -1036,15 +1043,17 @@ if __name__ == "__main__":
     parser.add_argument("--geneMin", type=float, default=-1.0)        # not pass to the next process,  genes betwen geneMin and -geneMin or 0 to 0/1
     parser.add_argument("--gpu", type=str, default='False')        # pass to the next process
     parser.add_argument("--slurm", type=str, default='False')      # pass to the next process
+    parser.add_argument("--pbs", type=str, default='False')      # pass to the next process
+    parser.add_argument("--balsam", type=str, default='False')      # pass to the next process
     parser.add_argument("--parallel", type=str, default='False')      # pass to the next process
 
     parser.add_argument("--evolutionType", type=str, default='CMA_ES') # GA, CMA_ES, SNES, etc. Comma-separated for multiple (e.g. GA,CMA_ES,SNES) - randomly picks one per agent
     
     # Example - Find the Siquence task
-    parser.add_argument("--path", type=str, default='../Para-HADES_Tasks/dot_tracing25f')   #ES_FindSeq    # pass to the next process
-    parser.add_argument("--paramFile", type=str, default='task_dotTracing.yaml')      # pass to the next process
+    parser.add_argument("--path", type=str, default='../Para-HADES_Tasks/dot_traceNoSTDP4')   #ES_FindSeq    # pass to the next process
+    parser.add_argument("--paramFile", type=str, default=None)      # pass to the next process
     parser.add_argument("--taskFilename", type=str, default='task_dotTracing.py')      # pass to the next process
-    parser.add_argument("--evolutionTarget", type=int, default=1)      # 1 = Max, -1 = Min
+    parser.add_argument("--evolutionTarget", type=int, default=-1)      # 1 = Max, -1 = Min
 
     # DO NOT CHANGE-----Internal var-------------
     parser.add_argument("--part", type=int, default=1)
@@ -1058,6 +1067,8 @@ if __name__ == "__main__":
     args.agent_idx = None if args.agent_idx == -1 else args.agent_idx
     args.gpu = True if args.gpu == 'True' or args.gpu == 'true' else False
     args.slurm = True if args.slurm == 'True' or args.slurm == 'true' else False
+    args.pbs = True if args.pbs == 'True' or args.pbs == 'true' else False
+    args.balsam = True if args.balsam == 'True' or args.balsam == 'true' else False
     args.parallel = True if args.parallel == 'True' or args.parallel == 'true' else False
 
     if (args.num_of_agents * args.total_testsGene_with_same_agent) > args.populationSize:
@@ -1078,7 +1089,19 @@ if __name__ == "__main__":
                 args.paramFile = default_yml
 
 
-    if args.slurm: 
+    if args.pbs or args.balsam:
+        # GA.py passes --pbs/--balsam on to the task; a task without these options would stop at once
+        # with "unrecognized arguments" inside its queued job and the chain would end silently
+        try:
+            with open(args.taskFilename.replace('"', ''), 'rt') as f:
+                task_source = f.read()
+        except OSError:
+            task_source = '"--pbs" "--balsam"'   # cannot read it here; the task itself will complain
+        for flag, on in (('--pbs', args.pbs), ('--balsam', args.balsam)):
+            if on and ('"' + flag + '"') not in task_source and ("'" + flag + "'") not in task_source:
+                raise SystemExit(f'{args.taskFilename} does not support {flag}; supported: task_FindSeq.py, task_BindsNET_DotChase.py')
+
+    if args.slurm or args.pbs or args.balsam: 
         args.parallel = False
 
     # OVERloading agent_counter
@@ -1109,13 +1132,10 @@ if __name__ == "__main__":
     # Install signal handlers only now — args is fully parsed and normalized, so
     # the handler can never fire with args=None. params_config is filled in by
     # main() (or by the handler's YAML fallback when SIGTERM arrives early).
-
-    # for testing locally, comment out sigterm
-    # _install_signal_handlers()
+    _install_signal_handlers()
 
     print(f'---- Start Task ----- {datetime.now().strftime("_%d-%m-%Y-%H-%M-%S-%f")}', flush=True)
     start_time = time.time()
     main(args)
     print(f'---- End Task ----- {datetime.now().strftime("_%d-%m-%Y-%H-%M-%S-%f")}', flush=True)
     print(f'---- Task Total Time -----T {(time.time() - start_time)} sec', flush=True)
-
