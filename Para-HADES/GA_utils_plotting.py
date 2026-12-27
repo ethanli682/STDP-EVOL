@@ -35,7 +35,7 @@ import time
 from GA_utils_history_loader import ChunkedGeneHistoryLoader
 
 
-def plotTable(args, data_plot, names):
+def plotTable(args, data_plot, names, force_linear=False):
     import matplotlib.pyplot as plt
     import numpy as np
     from datetime import datetime
@@ -186,7 +186,7 @@ def plotTable(args, data_plot, names):
                     title_parts.append(field_name)
 
                     # --- 2. Y-Axis Logic (>10x check) ---
-                    y_scale_type = check_y_log_scale(y_curr)
+                    y_scale_type = "linear" if force_linear else check_y_log_scale(y_curr)
                     
                     # Add "(Log Scale)" text if applicable
                     label_text = field_name

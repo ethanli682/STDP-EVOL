@@ -195,7 +195,7 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
                  weight_features=None, render_replays=True, render_every=25,
                  replay_fps=20, replay_prefix="replay", view_r=14,
                  dim=28, diagnostics=None, reward_type=2, target_spikes=8.0,
-                 activity_summary=None, spike_sigma=2.0, start_seed=1):
+                 activity_summary=None, spike_sigma=2.0, start_seed=1, episode_intercepts=None):
     if episodes <= 0:
         raise ValueError("runSimulator requires at least one episode; skip disabled phases in do_task")
     if not np.isfinite(target_spikes) or target_spikes <= 0:
@@ -405,6 +405,8 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
         #     out_of_range_cnter += 1
         perf = sum_reward / 100
         past_performances.append(perf)
+        if episode_intercepts is not None:
+            episode_intercepts.append(intercepts)
         # if diagnostics is not None:
         #     diagnostics.append({
         #         "episode": ep, "steps": step, "ac_active_fraction": ac_frac,
@@ -675,7 +677,7 @@ def run_simulation(param):
     # association to motor layer, the only learning layer
     # Each AC neuron has one initial weight per action, shared at initialization
     # by all motor neurons in that action's population.
-    ac_action_weights = geneArray(param, "w_ac_mc", args.ac * moveChoices)
+    ac_action_weights = geneArray(param, "w_ac_mc", args.ac * moveChoices) * geneScalar(param, "s_ac_mc")
     W_ac_mc = torch.as_tensor(ac_action_weights, device=DEVICE).reshape(args.ac, moveChoices)
     W_ac_mc = W_ac_mc.repeat_interleave(args.mc_pop, dim=1)
     feat_ac_mc = Weight(name="w_ac_mc", value=W_ac_mc, range=[0,1],
@@ -694,8 +696,8 @@ def run_simulation(param):
         sb = slice(b * args.mc_pop, (b + 1) * args.mc_pop)
         m_ab = torch.rand(args.mc_pop, args.mc_pop, generator=opp_gen)
         m_ba = torch.rand(args.mc_pop, args.mc_pop, generator=opp_gen)
-        W_mc_opp[sa, sb] = m_ab.float().to(DEVICE) * -1.0  # a inhibits b
-        W_mc_opp[sb, sa] = m_ba.float().to(DEVICE) * -1.0  # b inhibits a
+        W_mc_opp[sa, sb] = m_ab.float().to(DEVICE) * -0.5  # a inhibits b
+        W_mc_opp[sb, sa] = m_ba.float().to(DEVICE) * -0.5  # b inhibits a
 
     feat_mc_opp = Weight(name="w_mc_opp", value=W_mc_opp)
     net.add_connection(
@@ -745,6 +747,7 @@ def run_simulation(param):
     print("Testing the model:")
     environment.changeFileSuffix("train", "test")
     test_activity = {}
+    test_intercepts = []
     fitness = runSimulator(
         net, environment, spikes, args.tst_eps, W_grid, peak,
         feat_ac_mc, gran=args.granularity,
@@ -753,7 +756,7 @@ def run_simulation(param):
         render_every=args.render_every, replay_fps=args.replay_fps,
         replay_prefix="replay_test", view_r=args.view_r, dim=dim,
         diagnostics=test_diagnostics, reward_type=2, activity_summary=test_activity,
-        start_seed=start_seed + args.trn_eps
+        start_seed=start_seed + args.trn_eps, episode_intercepts=test_intercepts
     )
 
     print(f"RETURNED FITNESS: {fitness}", flush=True)
@@ -762,6 +765,7 @@ def run_simulation(param):
     return {
         "fitnessScore": float(fitness),
         "layer_activity": test_activity,
+        "interceptions": float(np.mean(test_intercepts)),
         # "train_fitness": float(train_fitness),
         # "train_episodes": train_diagnostics,
         "test_episodes": test_diagnostics,

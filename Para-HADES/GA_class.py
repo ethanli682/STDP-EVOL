@@ -381,7 +381,7 @@ class difEvoInit():
                     agent_id=args.agent_idx,
                     geneFormat=self.geneFormat,
                     required_keys_and_types=['epoch', 'iteration', 'fitnessScore', 'loss',
-                                                'Average pairwise distances', 'fname', 'Average pairwise distances'],
+                                                'Average pairwise distances', 'fname', 'interceptions'],
                     shuffle=True
                 )
                 data = loader.loadAllGeneHistory(

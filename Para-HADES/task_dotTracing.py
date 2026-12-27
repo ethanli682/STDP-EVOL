@@ -86,6 +86,7 @@ def main(args):
         #       f"{pformat(params_config[gene_num].get('param', {}), sort_dicts=False)}",
         #       flush=True)
         fitness = []
+        interceptions = []
         activity_reports = []
         for test in range(args.total_test_with_same_param):
             #-----------------------
@@ -99,6 +100,7 @@ def main(args):
                 outP = {"fitnessScore": None, "error": "Task returned no result"}
             if outP['fitnessScore'] is not None:
                 fitness.append(outP['fitnessScore'])
+                interceptions.append(outP['interceptions'])
                 activity_reports.append(outP.get('layer_activity', {}))
 
         print(f"[{candidate_label}] Fitness scores: {fitness} | "
@@ -106,6 +108,7 @@ def main(args):
               flush=True)
         if len(fitness) > 0:
             outP['fitnessScore'] = fitness
+            outP['interceptions'] = float(np.mean(interceptions))
             outP['layer_activity'] = average_activity_reports(activity_reports)
             print(
                 f"[{candidate_label}] Activity measurements for GA: "

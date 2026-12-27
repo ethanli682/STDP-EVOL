@@ -906,6 +906,13 @@ def main(args):
                             names.extend([['fitness Score', 'loss']])
 
                         plotTable(args, plot_data, names)
+                        hits = [d for d in valid_history if d.get('interceptions') is not None]
+                        if len(hits) >= 2:
+                            metric = 'Interceptions per test episode'
+                            plotTable(args, {
+                                'iteration': [d['iteration'] for d in hits],
+                                metric: [d['interceptions'] for d in hits],
+                            }, [[metric]], force_linear=True)
                         del plot_data
                 
                 
@@ -1050,10 +1057,10 @@ if __name__ == "__main__":
     parser.add_argument("--evolutionType", type=str, default='CMA_ES') # GA, CMA_ES, SNES, etc. Comma-separated for multiple (e.g. GA,CMA_ES,SNES) - randomly picks one per agent
     
     # Example - Find the Siquence task
-    parser.add_argument("--path", type=str, default='../Para-HADES_Tasks/dot_traceNoSTDP4')   #ES_FindSeq    # pass to the next process
+    parser.add_argument("--path", type=str, default='../Para-HADES_Tasks/dot_trace5')   #ES_FindSeq    # pass to the next process
     parser.add_argument("--paramFile", type=str, default=None)      # pass to the next process
     parser.add_argument("--taskFilename", type=str, default='task_dotTracing.py')      # pass to the next process
-    parser.add_argument("--evolutionTarget", type=int, default=-1)      # 1 = Max, -1 = Min
+    parser.add_argument("--evolutionTarget", type=int, default=1)      # 1 = Max, -1 = Min
 
     # DO NOT CHANGE-----Internal var-------------
     parser.add_argument("--part", type=int, default=1)
