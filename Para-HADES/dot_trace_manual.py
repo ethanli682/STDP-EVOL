@@ -1,7 +1,6 @@
 # the goal of this is to improve upon the rewarding mechanism
 
 
-# TRY XAVIER DIST FOR THE WEIGHT INITIALIZATION
 # try with s
 # next try evolving for all const for grid cell
 
@@ -610,65 +609,55 @@ def run_simulation(param):
     net.add_layer(ac,   name=LAYER_AC)
     net.add_layer(mc,   name=LAYER_MC)
 
-    # generator for gcpc weights
+    # Keep the same Xavier draws and connectivity masks across candidates.
     w_gen = torch.Generator(device="cpu").manual_seed(29)
+    gen_a = torch.Generator(device="cpu").manual_seed(20)
+    gen_t = torch.Generator(device="cpu").manual_seed(23)
 
-    # grid cell to place cell connections
-    gen_a = torch.Generator(device="cpu").manual_seed(20) # for mask
-    gc_pc_mask_a = (torch.rand(n_gc, args.n_pc, generator=gen_a)
-                    < 0.4).float().to(DEVICE)
-    W_gc_pc_a = gc_pc_mask_a * torch.rand(n_gc, args.n_pc, generator=w_gen).to(DEVICE)
-    W_gc_pc_a = (W_gc_pc_a / gc_pc_mask_a.sum(0).mean().clamp(min=1.0).sqrt()
-                 ) * 4.5 
+    # Grid cells to place cells
+    W_gc_pc_a = torch.empty(n_gc, args.n_pc)
+    W_gc_pc_t = torch.empty(n_gc, args.n_pc)
+    torch.nn.init.xavier_uniform_(W_gc_pc_a, gain=4.5, generator=w_gen)
+    torch.nn.init.xavier_uniform_(W_gc_pc_t, gain=3.5, generator=w_gen)
+    W_gc_pc_a *= torch.rand(W_gc_pc_a.shape, generator=gen_a) < 0.4
+    W_gc_pc_t *= torch.rand(W_gc_pc_t.shape, generator=gen_t) < 0.4
 
-    gen_t = torch.Generator(device="cpu").manual_seed(23) # for mask
-    gc_pc_mask_t = (torch.rand(n_gc, args.n_pc, generator=gen_t)
-                    < 0.4).float().to(DEVICE)
-    W_gc_pc_t = gc_pc_mask_t * torch.rand(n_gc, args.n_pc, generator=w_gen).to(DEVICE)
-    W_gc_pc_t = (W_gc_pc_t / gc_pc_mask_t.sum(0).mean().clamp(min=1.0).sqrt()
-                 ) * 3.5
-
-    feat_gc_pc_a = Weight(name="w_gc_pc_a", value=W_gc_pc_a)
+    feat_gc_pc_a = Weight(name="w_gc_pc_a", value=W_gc_pc_a.to(DEVICE))
     net.add_connection(
         MulticompartmentConnection(source=gc_a, target=pc_a,
                                    pipeline=[feat_gc_pc_a], device=DEVICE),
         source=LAYER_GCA, target=LAYER_PCA)
 
-    feat_gc_pc_t = Weight(name="w_gc_pc_t", value=W_gc_pc_t)
+    feat_gc_pc_t = Weight(name="w_gc_pc_t", value=W_gc_pc_t.to(DEVICE))
     net.add_connection(
         MulticompartmentConnection(source=gc_t, target=pc_t,
                                    pipeline=[feat_gc_pc_t], device=DEVICE),
         source=LAYER_GCT, target=LAYER_PCT)
 
-    # PLACE to ASSOCIATION connection
-    dense_fan = float(2 * args.n_pc)
-    pc_ac_a_mask = (torch.rand(args.n_pc, args.ac, generator=gen_a)
-                    < 0.6).float().to(DEVICE)
-    W_pc_ac_a = (pc_ac_a_mask
-                 * torch.rand(args.n_pc, args.ac, generator=w_gen).to(DEVICE)
-                 / np.sqrt(dense_fan)) * 0.25
-    pc_ac_t_mask = (torch.rand(args.n_pc, args.ac, generator=gen_t)
-                    < 0.6).float().to(DEVICE)
-    W_pc_ac_t = (pc_ac_t_mask
-                 * torch.rand(args.n_pc, args.ac, generator=w_gen).to(DEVICE)
-                 / np.sqrt(dense_fan)) * 0.25
+    # Place cells to association cells
+    W_pc_ac_a = torch.empty(args.n_pc, args.ac)
+    W_pc_ac_t = torch.empty(args.n_pc, args.ac)
+    torch.nn.init.xavier_uniform_(W_pc_ac_a, gain=4.0, generator=w_gen)
+    torch.nn.init.xavier_uniform_(W_pc_ac_t, gain=4.0, generator=w_gen)
+    W_pc_ac_a *= torch.rand(W_pc_ac_a.shape, generator=gen_a) < 0.6
+    W_pc_ac_t *= torch.rand(W_pc_ac_t.shape, generator=gen_t) < 0.6
 
-    feat_pc_ac_a = Weight(name="w_pc_ac_a", value=W_pc_ac_a)
+    feat_pc_ac_a = Weight(name="w_pc_ac_a", value=W_pc_ac_a.to(DEVICE))
     net.add_connection(
         MulticompartmentConnection(source=pc_a, target=ac,
                                    pipeline=[feat_pc_ac_a], device=DEVICE),
         source=LAYER_PCA, target=LAYER_AC)
 
-    feat_pc_ac_t = Weight(name="w_pc_ac_t", value=W_pc_ac_t)
+    feat_pc_ac_t = Weight(name="w_pc_ac_t", value=W_pc_ac_t.to(DEVICE))
     net.add_connection(
         MulticompartmentConnection(source=pc_t, target=ac,
                                    pipeline=[feat_pc_ac_t], device=DEVICE),
         source=LAYER_PCT, target=LAYER_AC)
 
-    W_rec = torch.randn(args.ac, args.ac, generator=w_gen).to(DEVICE)
-    W_rec = W_rec * -0.05
+    W_rec = torch.empty(args.ac, args.ac)
+    torch.nn.init.xavier_uniform_(W_rec, generator=w_gen)
     W_rec.fill_diagonal_(0.0)
-    feat_rec = Weight(name="w_rec", value=W_rec)
+    feat_rec = Weight(name="w_rec", value=W_rec.to(DEVICE))
     net.add_connection(
         MulticompartmentConnection(source=ac, target=ac,
                                    pipeline=[feat_rec], device=DEVICE),
