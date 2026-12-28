@@ -3,6 +3,9 @@
 # evolve weight scalar is similar to threashold
 # 
 
+#NOTE: for the interception tracking. GA class.py line 384 requires the interception
+
+
 
 import os, sys, json, subprocess, signal, argparse, pickle, zstandard
 import traceback

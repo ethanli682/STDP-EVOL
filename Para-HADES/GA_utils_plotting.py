@@ -186,7 +186,10 @@ def plotTable(args, data_plot, names, force_linear=False):
                     title_parts.append(field_name)
 
                     # --- 2. Y-Axis Logic (>10x check) ---
-                    y_scale_type = "linear" if force_linear else check_y_log_scale(y_curr)
+                    if force_linear or field_name == "fitness Score":
+                        y_scale_type = "linear"
+                    else:
+                        y_scale_type = check_y_log_scale(y_curr)
                     
                     # Add "(Log Scale)" text if applicable
                     label_text = field_name

@@ -31,11 +31,12 @@ param:
   s_ac_mc: 
     name: s_ac_mc
     type: float
-    max: 2.0
-    min: 0.0
-
+    max: 0.9
+    min: 0.05
     
-# add evol params
+
+
+# add evol params like nu
 
 
 main:

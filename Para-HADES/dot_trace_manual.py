@@ -179,15 +179,13 @@ def geneArray(param, key, n):
     return a
 
 
-# select action based on the largest spiking population
-def wtaAction(mc_spikes, n_actions, rng):
-    """mc_spikes: (time, n_mc) -> action index. Aggregate count per subpopulation."""
-    counts = mc_spikes.sum(0)
-    pops = torch.chunk(counts, n_actions)
-    agg = torch.stack([p.sum() for p in pops])
-    if agg.max() == 0:
+def sampleAction(mc_spikes, n_actions, rng):
+    """Sample each action in proportion to its motor population's spike count."""
+    counts = mc_spikes.sum(0).reshape(n_actions, -1).sum(1).cpu().numpy()
+    total = counts.sum()
+    if total == 0:
         return int(rng.integers(0, n_actions))
-    return int(torch.argmax(agg).item())
+    return int(rng.choice(n_actions, p=counts / total))
 
 # TRAINING LOOP
 def runSimulator(net, env, spikes, episodes, W_grid, peak,
@@ -285,6 +283,9 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
                 r *= (ep/episodes+0.5)
             reward = torch.tensor(r, dtype=torch.float32, device=DEVICE)
 
+            # Use the target's new position for visibility and sensory input.
+            tr, tc = env.dots[0].row[0], env.dots[0].col[0]
+
             # W_grid is (n_world, n_gc): row k is the grid-cell population code
             # for board square k. Because the lattice is anchored to the WORLD,
             # reading a position is a row lookup, not a matrix product.
@@ -347,8 +348,7 @@ def runSimulator(net, env, spikes, episodes, W_grid, peak,
             #     active_spike_sums[name] += active_counts.sum().item()
             #     active_neuron_windows[name] += active_counts.numel()
 
-            # get the action from the most active motor cell population
-            action = wtaAction(mc, env.action_space.n, rng)
+            action = sampleAction(mc, env.action_space.n, rng)
 
             rewards[step - 1] = r
             total_reward += r
@@ -683,8 +683,8 @@ def run_simulation(param):
     feat_ac_mc = Weight(name="w_ac_mc", value=W_ac_mc, range=[0,1],
                         learning_rule=MSTDPET, nu=[args.nu, args.nu])
     net.add_connection(
-        MulticompartmentConnection(source=ac, target=mc,
-                                   pipeline=[feat_ac_mc], device=DEVICE),
+        MulticompartmentConnection(source=ac, target=mc, traces=True,
+                                   pipeline=[feat_ac_mc], device=DEVICE, tc_e_trace=100.0),
         source=LAYER_AC, target=LAYER_MC)
 
     # MOTOR opponent inhibition (MC -> MC, frozen)
@@ -696,8 +696,13 @@ def run_simulation(param):
         sb = slice(b * args.mc_pop, (b + 1) * args.mc_pop)
         m_ab = torch.rand(args.mc_pop, args.mc_pop, generator=opp_gen)
         m_ba = torch.rand(args.mc_pop, args.mc_pop, generator=opp_gen)
-        W_mc_opp[sa, sb] = m_ab.float().to(DEVICE) * -0.5  # a inhibits b
-        W_mc_opp[sb, sa] = m_ba.float().to(DEVICE) * -0.5  # b inhibits a
+        W_mc_opp[sa, sb] = m_ab.float().to(DEVICE) * -0.15  # a inhibits b
+        W_mc_opp[sb, sa] = m_ba.float().to(DEVICE) * -0.15  # b inhibits a
+
+    # Up, right, down and left each inhibit Stay.
+    W_mc_opp[args.mc_pop:5 * args.mc_pop, :args.mc_pop] = -0.15 * torch.rand(
+        4 * args.mc_pop, args.mc_pop, generator=opp_gen
+    ).to(DEVICE)
 
     feat_mc_opp = Weight(name="w_mc_opp", value=W_mc_opp)
     net.add_connection(
